@@ -233,18 +233,55 @@ jobs:
 
           mapfile -t listed_repos < <(jq -r '.[].nameWithOwner' <<< "$repo_json")
 
+          # 读取持久化排除清单：每行支持 owner/repo 或 GitHub 仓库链接。
+          exclusion_file=".github/fork-sync-exclusions.txt"
+          declare -A excluded_repos=()
+
+          if [[ -f "$exclusion_file" ]]; then
+            while IFS= read -r entry || [[ -n "$entry" ]]; do
+              # 去掉行内注释、Windows 换行符和首尾空格
+              entry="${entry%%#*}"
+              entry="${entry//$'\r'/}"
+              entry="${entry#"${entry%%[![:space:]]*}"}"
+              entry="${entry%"${entry##*[![:space:]]}"}"
+              [[ -n "$entry" ]] || continue
+
+              # 接受完整链接、带不带 .git 的仓库路径
+              entry="${entry#https://github.com/}"
+              entry="${entry#http://github.com/}"
+              entry="${entry#github.com/}"
+              entry="${entry%/}"
+              entry="${entry%.git}"
+
+              excluded_repos["${entry,,}"]=1
+            done < "$exclusion_file"
+          else
+            echo "未找到排除清单：$exclusion_file"
+          fi
+
           repos=()
+          excluded_repo_names=()
           current_repo="${GITHUB_REPOSITORY,,}"
 
           for repo in "${listed_repos[@]}"; do
-            if [[ "${repo,,}" == "$current_repo" ]]; then
+            repo_lower="${repo,,}"
+
+            if [[ "$repo_lower" == "$current_repo" ]]; then
               echo "排除当前工作流仓库：$repo"
               continue
             fi
+
+            if [[ -n "${excluded_repos[$repo_lower]:-}" ]]; then
+              echo "排除清单中标记为不需同步：$repo"
+              excluded_repo_names+=("$repo")
+              continue
+            fi
+
             repos+=("$repo")
           done
 
           total_count=${#repos[@]}
+          excluded_count=${#excluded_repo_names[@]}
           success_count=0
           skipped_count=0
           timeout_count=0
@@ -256,6 +293,17 @@ jobs:
             echo "运行时间（UTC）：$(date -u '+%Y-%m-%d %H:%M:%S')"
             echo '单仓库超时限制：10 分钟'
             echo "已排除当前工作流仓库：$GITHUB_REPOSITORY"
+            echo "排除清单跳过的仓库数：$excluded_count"
+
+            if ((excluded_count > 0)); then
+              echo
+              echo '### 排除清单中的仓库（未执行同步）'
+              echo
+              for excluded_repo in "${excluded_repo_names[@]}"; do
+                printf -- '- `%s`\n' "$excluded_repo"
+              done
+            fi
+
             echo
             echo '## 仓库处理结果'
             echo
@@ -306,7 +354,8 @@ jobs:
             echo '## 统计'
             echo
             echo "- Fork 列表中的仓库数：${#listed_repos[@]}"
-            echo "- 实际处理数（已排除自身）：$total_count"
+            echo "- 排除清单跳过：$excluded_count"
+            echo "- 实际处理数（已排除自身和清单仓库）：$total_count"
             echo "- 成功：$success_count"
             echo "- 跳过：$skipped_count"
             echo "- 超时：$timeout_count"
@@ -315,7 +364,7 @@ jobs:
 
           cat "$report_file" >> "$GITHUB_STEP_SUMMARY"
 
-          echo "汇总：处理 $total_count 个；成功 $success_count；跳过 $skipped_count；超时 $timeout_count；失败 $failed_count"
+          echo "汇总：实际处理 $total_count 个；排除清单跳过 $excluded_count 个；成功 $success_count；跳过 $skipped_count；超时 $timeout_count；失败 $failed_count"
 
           if ((timeout_count > 0 || failed_count > 0)); then
             exit 1
